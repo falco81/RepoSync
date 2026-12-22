@@ -14,7 +14,110 @@ MKDOCS_DIR="/opt/github-mirror/mkdocs"
 WWW_DIR="/var/www/html/docs"
 ARCHIVE_DIR="/opt/github-mirror/archive"  # physical dir – Apache serves this as /rawfiles/
 LOG="/var/log/github-mirror/sync.log"
-KEEP_DAYS=60                             # retain archives for 2 months
+
+# ---- Archive retention (applied to each repository separately) ----
+KEEP_DAYS=30     # delete archives older than this many days
+KEEP_MAX=10      # keep at most this many newest archives per repo (0 = no limit)
+KEEP_MIN=1       # always keep this many newest archives, regardless of age
+
+for V in KEEP_DAYS KEEP_MAX KEEP_MIN; do
+  if [[ ! "${!V}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "Invalid $V='${!V}' - must be a whole number. Nothing was changed." >&2
+    exit 1
+  fi
+done
+
+# ============================================================
+# Functions
+# ============================================================
+
+# Create an archive via a temporary file, so that a failed tar (e.g. full disk)
+# never leaves a broken .tar.gz behind.
+create_archive() {
+  local name="$1" out="$ARCHIVE_DIR/$1/$1_${TIMESTAMP}.tar.gz"
+  if tar -czf "$out.part" --exclude='.git' -C "$REPOS_DIR" "$name" 2>> "$LOG"; then
+    mv -f "$out.part" "$out"
+  else
+    rm -f "$out.part"
+    echo "  ERROR: archive failed: $name" >> "$LOG"
+    return 1
+  fi
+}
+
+# Delete archives according to KEEP_DAYS / KEEP_MAX / KEEP_MIN.
+# With "dry" as the first argument it only prints what would be deleted.
+apply_retention() {
+  local mode="$1" now dir file i age size reason count=0 bytes=0
+  now=$(date +%s)
+  [ "$mode" = "dry" ] || find "$ARCHIVE_DIR" -name "*.tar.gz.part" -delete
+
+  for dir in "$ARCHIVE_DIR"/*/; do
+    [ -d "$dir" ] || continue
+    i=0
+    # The timestamp is part of the file name, so reverse sort = newest first
+    while IFS= read -r file; do
+      i=$((i + 1))
+      [ "$i" -le "$KEEP_MIN" ] && continue
+      age=$(( (now - $(stat -c %Y "$file")) / 86400 ))
+      if [ "$KEEP_MAX" -gt 0 ] && [ "$i" -gt "$KEEP_MAX" ]; then
+        reason="over $KEEP_MAX archives"
+      elif [ "$age" -gt "$KEEP_DAYS" ]; then
+        reason="$age days old"
+      else
+        continue
+      fi
+      size=$(stat -c %s "$file")
+      if [ "$mode" = "dry" ]; then
+        echo "  would delete: $(basename "$file") ($(numfmt --to=iec "$size"), $reason)"
+      else
+        rm -f "$file" || continue
+        echo "  Deleted: $(basename "$file") ($reason)" >> "$LOG"
+      fi
+      count=$((count + 1)); bytes=$((bytes + size))
+    done < <(find "$dir" -maxdepth 1 -type f -name "*.tar.gz" | sort -r)
+  done
+  RETENTION_RESULT="$count archives, $(numfmt --to=iec "$bytes")"
+}
+
+# Generated MkDocs files are only needed during the build
+remove_build_files() {
+  rm -rf "${MKDOCS_DIR:?}/docs" "${MKDOCS_DIR:?}/site"
+}
+
+# ============================================================
+# Preview – show what retention would delete, change nothing
+# Usage: ./sync-github.sh --cleanup --dry-run
+# ============================================================
+if [[ "$1" == "--cleanup" && "$2" == "--dry-run" ]]; then
+  echo "KEEP_DAYS=$KEEP_DAYS KEEP_MAX=$KEEP_MAX KEEP_MIN=$KEEP_MIN"
+  apply_retention dry
+  echo "Would delete: $RETENTION_RESULT. Nothing was changed."
+  echo "MkDocs build files that would also be removed:"
+  du -shc "$MKDOCS_DIR/docs" "$MKDOCS_DIR/site" 2>/dev/null
+  exit 0
+elif [[ -n "$1" && "$1" != "--resync-archives" ]] && [[ "$1" != "--cleanup" || -n "$2" ]]; then
+  echo "Usage: $0 [--resync-archives | --cleanup [--dry-run]]" >&2
+  exit 1
+fi
+
+# Never let two runs (e.g. cron + manual) work on the same files
+exec 9> /opt/github-mirror/.sync.lock
+if ! flock -n 9; then
+  echo "Another run is in progress, exiting." | tee -a "$LOG" >&2
+  exit 1
+fi
+
+# ============================================================
+# Cleanup mode – free disk space now, without syncing
+# Usage: ./sync-github.sh --cleanup
+# ============================================================
+if [[ "$1" == "--cleanup" ]]; then
+  echo "CLEANUP: $(date '+%Y-%m-%d %H:%M')" >> "$LOG"
+  apply_retention
+  remove_build_files
+  echo "Deleted: $RETENTION_RESULT, plus MkDocs build files." | tee -a "$LOG"
+  exit 0
+fi
 
 echo "==============================" >> "$LOG"
 echo "START: $(date '+%Y-%m-%d %H:%M')" >> "$LOG"
@@ -53,10 +156,7 @@ if [[ "$1" == "--resync-archives" ]]; then
 
     if [ "$VALID" -eq 0 ]; then
       echo "  Rebuilding archive: $REPO_NAME" >> "$LOG"
-      tar -czf "$REPO_ARCHIVE_DIR/${REPO_NAME}_${TIMESTAMP}.tar.gz" \
-        --exclude='.git' \
-        -C "$REPOS_DIR" "$REPO_NAME" 2>> "$LOG"
-      ((RESYNC_COUNT++))
+      create_archive "$REPO_NAME" && ((RESYNC_COUNT++))
     else
       echo "  OK (skipping): $REPO_NAME ($VALID valid archive(s) exist)" >> "$LOG"
     fi
@@ -107,9 +207,7 @@ for REPO_URL in $REPOS; do
 
     if [ "$OLD_HASH" != "$NEW_HASH" ]; then
       echo "  Archiving changes: $REPO_NAME ($TIMESTAMP)" >> "$LOG"
-      tar -czf "$REPO_ARCHIVE_DIR/${REPO_NAME}_${TIMESTAMP}.tar.gz" \
-        --exclude='.git' \
-        -C "$REPOS_DIR" "$REPO_NAME" 2>> "$LOG"
+      create_archive "$REPO_NAME"
     else
       echo "  No changes: $REPO_NAME" >> "$LOG"
     fi
@@ -117,15 +215,14 @@ for REPO_URL in $REPOS; do
     echo "Clone: $REPO_NAME" >> "$LOG"
     git clone --quiet "$AUTH_URL" "$REPO_PATH" 2>> "$LOG"
     echo "  Initial archive: $REPO_NAME ($TIMESTAMP)" >> "$LOG"
-    tar -czf "$REPO_ARCHIVE_DIR/${REPO_NAME}_${TIMESTAMP}.tar.gz" \
-      --exclude='.git' \
-      -C "$REPOS_DIR" "$REPO_NAME" 2>> "$LOG"
+    create_archive "$REPO_NAME"
   fi
 done
 
-# ---- 3. Delete archives older than KEEP_DAYS ----
-echo "Cleaning old archives (>${KEEP_DAYS} days)..." >> "$LOG"
-find "$ARCHIVE_DIR" -name "*.tar.gz" -mtime +$KEEP_DAYS -delete
+# ---- 3. Apply archive retention ----
+echo "Retention (days=$KEEP_DAYS max=$KEEP_MAX min=$KEEP_MIN)..." >> "$LOG"
+apply_retention
+echo "  Deleted: $RETENTION_RESULT" >> "$LOG"
 TOTAL_FILES=$(find "$ARCHIVE_DIR" -name "*.tar.gz" | wc -l)
 echo "  Remaining archives: $TOTAL_FILES" >> "$LOG"
 
@@ -183,10 +280,13 @@ EOF
 
 # ---- 7. Archive overview page ----
 ARCHIVE_INDEX="$MKDOCS_DIR/docs/archives.md"
+MAX_TEXT=""
+[ "$KEEP_MAX" -gt 0 ] && MAX_TEXT=", at most **$KEEP_MAX** per repository"
 cat > "$ARCHIVE_INDEX" << EOF
 # 🗄️ Repository Archives
 
-Snapshots of all repositories – retained for **2 months**.
+Snapshots of all repositories – retained for **$KEEP_DAYS days**$MAX_TEXT.
+The newest $KEEP_MIN per repository are always kept.
 A new archive is created **only when changes are detected**.
 
 <a href="$SITE_URL/rawfiles/" target="_blank" style="background:#1976D2;color:white;padding:8px 16px;text-decoration:none;border-radius:5px;font-weight:bold;">📂 Open raw file browser</a>
@@ -305,12 +405,15 @@ EOF
 # ---- 9. Build MkDocs ----
 echo "Building MkDocs site..." >> "$LOG"
 cd "$MKDOCS_DIR"
-mkdocs build --quiet 2>> "$LOG"
-
-# ---- 10. Deploy to Apache ----
-echo "Deploying to Apache..." >> "$LOG"
-rsync -a --delete --exclude="/rawfiles" "$MKDOCS_DIR/site/" "$WWW_DIR/"
-chown -R apache:apache "$WWW_DIR"
+if mkdocs build --quiet 2>> "$LOG"; then
+  # ---- 10. Deploy to Apache ----
+  echo "Deploying to Apache..." >> "$LOG"
+  rsync -a --delete --exclude="/rawfiles" "$MKDOCS_DIR/site/" "$WWW_DIR/" 2>> "$LOG"
+  chown -R apache:apache "$WWW_DIR"
+else
+  echo "ERROR: MkDocs build failed, keeping the current website" >> "$LOG"
+fi
+remove_build_files
 
 # ---- 11. Summary ----
 TOTAL_SIZE=$(du -sh "$ARCHIVE_DIR" 2>/dev/null | cut -f1)

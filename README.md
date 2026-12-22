@@ -12,7 +12,7 @@ A self-hosted solution that automatically mirrors all your GitHub repositories t
 - 🗄️ Versioned `.tar.gz` archives – created only when changes are detected
 - 🔄 Automatic hourly sync via cron
 - 🔒 HTTPS support with your own certificates
-- 🧹 Archives automatically cleaned up after 2 months
+- 🧹 Archives automatically cleaned up by age and count per repository
 
 ---
 
@@ -55,7 +55,7 @@ All repositories appear in the **left sidebar** under the Projects tab – fully
 ```
 /opt/github-mirror/
 ├── repos/          # cloned repositories (raw git)
-├── mkdocs/         # MkDocs project (generated)
+├── mkdocs/         # MkDocs project (generated, emptied after each deploy)
 ├── archive/        # versioned .tar.gz archives  ← physical location
 └── venv/           # Python virtual environment
 
@@ -199,7 +199,21 @@ Edit `/opt/github-mirror/sync-github.sh` and set these variables:
 | `GITHUB_USER` | Your GitHub username | `your-username` |
 | `GITHUB_TOKEN` | Personal Access Token | `ghp_xxxxxxxxxxxx` |
 | `SITE_URL` | Public URL of your server | `https://docs.example.com` |
-| `KEEP_DAYS` | How many days to retain archives | `60` |
+| `KEEP_DAYS` | Delete archives older than this many days | `30` |
+| `KEEP_MAX` | Keep at most this many newest archives per repository (`0` = no limit) | `10` |
+| `KEEP_MIN` | Always keep this many newest archives per repository, regardless of age | `1` |
+
+### Freeing disk space manually
+
+```bash
+# Show what would be deleted, change nothing
+/opt/github-mirror/sync-github.sh --cleanup --dry-run
+
+# Apply retention now and remove MkDocs build files
+/opt/github-mirror/sync-github.sh --cleanup
+```
+
+The website lists the deleted archives until the next regular sync.
 
 ---
 
@@ -231,7 +245,7 @@ if [ "$OLD_HASH" != "$NEW_HASH" ]; then
 fi
 ```
 
-Archives older than `KEEP_DAYS` are automatically deleted on each run.
+Retention (`KEEP_DAYS`, `KEEP_MAX`, `KEEP_MIN`) is applied on each run.
 
 ### ZIP on demand
 
